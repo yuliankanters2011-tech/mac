@@ -14,7 +14,9 @@ Een Android-app in Find-stijl om BLE-beacons in de buurt te vinden. Deze bijgewe
 - Tips/privacy-uitleg in de app. Geen account, server of cloudverbinding.
 
 ## Installeren
-Installeer `TentFinder.apk` op een Android-telefoon. Als Android daarom vraagt, sta installatie vanuit deze bron toe. Geef Bluetooth-toestemming; locatie is optioneel voor het opslaan van de telefoonpositie. Start de scan, zoek het RadBeacon (vaak met een naam zoals `RNTENT...`) en tik het juiste resultaat aan.
+Download de nieuwste `TentFinder-v*-debug.apk` onder **Releases** op GitHub (automatisch gebouwd via GitHub Actions, inclusief `.sha256`-checksum) en installeer die op een Android-telefoon. Als Android daarom vraagt, sta installatie vanuit deze bron toe. Geef Bluetooth-toestemming; locatie is optioneel voor het opslaan van de telefoonpositie. Start de scan, zoek het RadBeacon (vaak met een naam zoals `RNTENT...`) en tik het juiste resultaat aan.
+
+> Let op: de APK bij GitHub Releases is **debug-ondertekend** (`gradle assembleDebug`, zonder privésleutel in de repository) — geschikt voor eigen gebruik en testen.
 
 ## Grenzen / privacy
 De RBT-008 heeft zelf geen GPS. Deze app ontvangt alleen korte-afstands-Bluetooth-uitzendingen en bepaalt geen exacte afstand; RSSI kan sterk schommelen door muren, lichamen en telefoonmodel. De locatie is die van de telefoon op het moment dat de beacon wordt gezien, niet de locatie van de beacon. Er is geen achtergrondtracking: houd de app open tijdens zoeken. De locatietoestemming kan worden geweigerd; dan blijft BLE-nabijheidsdetectie bruikbaar. De gekozen beacon en laatst opgeslagen coördinaten blijven lokaal op de telefoon staan.
