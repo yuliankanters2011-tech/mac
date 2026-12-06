@@ -1,0 +1,173 @@
+name: Build and Release Android APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publiceer of werk GitHub Release bij met deze debug-APK'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      apk_file: ${{ steps.meta.outputs.apk_file }}
+      sha256: ${{ steps.verify.outputs.sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Read app version
+        id: meta
+        run: |
+          VERSION="$(sed -n "s/.*versionName[[:space:]]*['\"]\([^'\"]*\)['\"].*/\1/p" app/build.gradle | head -n 1)"
+          if [ -z "$VERSION" ] || ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)*([A-Za-z0-9._-]*)$ ]]; then
+            echo "Invalid or missing versionName in app/build.gradle: '$VERSION'" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=TentFinder-v${VERSION}-debug-apk" >> "$GITHUB_OUTPUT"
+          echo "apk_file=TentFinder-v${VERSION}-debug.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK signature and checksum
+        id: verify
+        env:
+          APK_FILE: ${{ steps.meta.outputs.apk_file }}
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK_PATH"
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "apksigner not found in Android SDK build-tools" >&2
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose "$APK_PATH"
+          mkdir -p release-dist
+          cp "$APK_PATH" "release-dist/$APK_FILE"
+          (cd release-dist && sha256sum "$APK_FILE" > "${APK_FILE}.sha256")
+          SHA256="$(cut -d ' ' -f 1 "release-dist/${APK_FILE}.sha256")"
+          SIZE="$(stat -c%s "release-dist/$APK_FILE")"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "Built $APK_FILE ($SIZE bytes), SHA-256: $SHA256"
+          {
+            echo "### Build resultaat"
+            echo "- Bestand: \`$APK_FILE\` ($SIZE bytes)"
+            echo "- SHA-256: \`$SHA256\`"
+            echo "- Ondertekening: geverifieerd met \`apksigner\` (standaard Gradle debug-keystore)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: release-dist/
+          if-no-files-found: error
+
+  publish-release:
+    needs: build-debug-apk
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+      || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    permissions:
+      contents: write
+    steps:
+      - name: Download built APK artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build-debug-apk.outputs.artifact_name }}
+          path: release-dist
+
+      - name: Verify downloaded checksum
+        env:
+          APK_FILE: ${{ needs.build-debug-apk.outputs.apk_file }}
+        run: |
+          cd release-dist
+          sha256sum -c "${APK_FILE}.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+          VERSION_NAME: ${{ needs.build-debug-apk.outputs.version }}
+          APK_FILE: ${{ needs.build-debug-apk.outputs.apk_file }}
+          SHA256: ${{ needs.build-debug-apk.outputs.sha256 }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+            UPDATE_EXISTING="true"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="v${VERSION_NAME}"
+            UPDATE_EXISTING="true"
+          else
+            TAG="v${VERSION_NAME}"
+            UPDATE_EXISTING="false"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$UPDATE_EXISTING" = "true" ]; then
+              gh release upload "$TAG" "release-dist/${APK_FILE}" "release-dist/${APK_FILE}.sha256" --clobber
+              echo "Updated assets on existing release $TAG."
+            else
+              echo "Release $TAG already exists; skipping automatic release on push to main. Bump versionName in app/build.gradle or push a new v* tag for a new release."
+            fi
+            exit 0
+          fi
+
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          # Tent Finder ${TAG} (debug APK)
+
+          Automatisch gebouwde Android-APK vanuit commit \`${TARGET_SHA}\` (\`${GITHUB_REF_NAME}\`).
+
+          ## Bestanden
+          - \`${APK_FILE}\` — Android-installatiepakket (\`nl.tentfinder.app\`, versie \`${VERSION_NAME}\`, minSdk 23, targetSdk 32, compileSdk 35)
+          - \`${APK_FILE}.sha256\` — SHA-256 checksum: \`${SHA256}\`
+
+          ## Installeren
+          1. Download \`${APK_FILE}\` op je Android-telefoon.
+          2. Sta installatie uit deze bron toe als Android daarom vraagt.
+          3. Geef Bluetooth-toestemming om BLE-beacons (zoals \`RNTENT...\`) te scannen. Locatietoestemming is optioneel en wordt alleen gebruikt om de telefoonpositie lokaal op te slaan.
+
+          ## Belangrijk (signing & testen)
+          - **Debug-ondertekend:** deze APK is door GitHub Actions gebouwd met \`gradle assembleDebug\` en ondertekend met een tijdelijke debug-keystore (er staan geen privésleutels of wachtwoorden in deze repository). Geschikt voor eigen gebruik en testen; voor officiële distributie hoor je een eigen lokale release-keystore te beheren.
+          - Handtekening is tijdens de build geverifieerd met \`apksigner\`, maar de APK is niet op een fysiek Android-toestel getest.
+          - De RBT-008 heeft geen GPS; de app werkt alleen met BLE-signaalsterkte (RSSI) terwijl de app open is.
+          EOF
+
+          gh release create "$TAG" \
+            "release-dist/${APK_FILE}" \
+            "release-dist/${APK_FILE}.sha256" \
+            --target "$TARGET_SHA" \
+            --title "Tent Finder ${TAG} (debug APK)" \
+            --notes-file "$NOTES_FILE"
+          rm -f "$NOTES_FILE"
